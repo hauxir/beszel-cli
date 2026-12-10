@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,27 @@ def _is_access_login_redirect(response: httpx.Response) -> bool:
         return False
     location = response.headers.get("location", "")
     return "cloudflareaccess.com" in location or "/cdn-cgi/access/login" in location
+
+
+# A line that is nothing but a JWT: the token `cloudflared access login` prints.
+_JWT_LINE = re.compile(r"^\s*[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\s*$")
+
+
+def _run_login(app_url: str) -> None:
+    """Run `cloudflared access login`, passing its output on without the token.
+
+    Its output goes to stderr, line by line as it comes, so the login URL shows
+    up while it waits (for when no browser opens, e.g. over SSH) and nothing
+    mixes with this CLI's own output. The token it prints when done is left
+    out: it would end up in terminal scrollback and logs, and the CLI reads it
+    from cloudflared itself afterwards.
+    """
+    with subprocess.Popen(["cloudflared", "access", "login", app_url], stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if _JWT_LINE.match(line):
+                line = "(token hidden)\n"
+            print(line, end="", file=sys.stderr, flush=True)
 
 
 class CloudflareAccessLogin(httpx.Auth):
@@ -80,8 +102,7 @@ class CloudflareAccessLogin(httpx.Auth):
         if not fresh_login and (token := self._stored_token()):
             return token
         print(f"Signing in to Cloudflare Access for {self.app_url} in your browser...", file=sys.stderr)
-        # Its output goes to stderr, so it can't mix with this CLI's output.
-        subprocess.run(["cloudflared", "access", "login", self.app_url], stdout=sys.stderr, check=False)
+        _run_login(self.app_url)
         token = self._stored_token()
         if not token:
             raise SystemExit(f"Signing in to Cloudflare Access for {self.app_url} did not finish.")
