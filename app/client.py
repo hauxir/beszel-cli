@@ -1,13 +1,115 @@
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Generator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+
+
+def service_token_headers() -> dict[str, str]:
+    """Cloudflare Access service-token headers, for a server behind Access.
+
+    Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET to send them with every
+    request (for machines without a browser); leave both unset otherwise.
+    """
+    client_id = os.environ.get("CF_ACCESS_CLIENT_ID")
+    client_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET")
+    if bool(client_id) != bool(client_secret):
+        raise SystemExit("Set both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, or neither.")
+    if not client_id or not client_secret:
+        return {}
+    return {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
+
+
+def _is_access_login_redirect(response: httpx.Response) -> bool:
+    if not response.is_redirect:
+        return False
+    location = response.headers.get("location", "")
+    return "cloudflareaccess.com" in location or "/cdn-cgi/access/login" in location
+
+
+class CloudflareAccessLogin(httpx.Auth):
+    """Sign in to Cloudflare Access through cloudflared, when the server asks.
+
+    A server behind Access answers a request without credentials with a
+    redirect to its login page. Then this takes the user's Access token from
+    cloudflared, running `cloudflared access login` (which opens the browser)
+    when there is none yet or it has expired, and sends the request again with
+    it. A server that is not behind Access never triggers any of this.
+    """
+
+    requires_request_body = True
+
+    def __init__(self, base_url: str) -> None:
+        parts = urlsplit(base_url)
+        self.app_url = f"{parts.scheme}://{parts.netloc}"
+        self.token: str | None = None
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if self.token:
+            request.headers["cf-access-token"] = self.token
+        response = yield request
+        if not _is_access_login_redirect(response):
+            return
+        # First the token cloudflared already has; if the server turns that
+        # down too, a fresh login.
+        for fresh_login in (False, True):
+            self.token = self._token(fresh_login)
+            request.headers["cf-access-token"] = self.token
+            response = yield request
+            if not _is_access_login_redirect(response):
+                return
+        raise SystemExit(
+            f"Cloudflare Access still refuses {self.app_url} after signing in. Is your account allowed in?"
+        )
+
+    def _token(self, fresh_login: bool) -> str:
+        if not shutil.which("cloudflared"):
+            raise SystemExit(
+                " ".join(
+                    [
+                        f"{self.app_url} is behind Cloudflare Access.",
+                        "Install cloudflared (e.g. `brew install cloudflared`) to sign in with your browser,",
+                        "or set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.",
+                    ]
+                )
+            )
+        if not fresh_login and (token := self._stored_token()):
+            return token
+        print(f"Signing in to Cloudflare Access for {self.app_url} in your browser...", file=sys.stderr)
+        # Its output goes to stderr, so it can't mix with this CLI's output.
+        subprocess.run(["cloudflared", "access", "login", self.app_url], stdout=sys.stderr, check=False)
+        token = self._stored_token()
+        if not token:
+            raise SystemExit(f"Signing in to Cloudflare Access for {self.app_url} did not finish.")
+        return token
+
+    def _stored_token(self) -> str | None:
+        result = subprocess.run(
+            ["cloudflared", "access", "token", f"-app={self.app_url}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        token = result.stdout.strip()
+        # A JWT; anything else is cloudflared saying there is no valid token.
+        return token if result.returncode == 0 and token.count(".") == 2 else None
 
 
 class BeszelClient:
     def __init__(self, base_url: str, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
-        self._client = httpx.Client(timeout=30.0)
+        service_token = service_token_headers()
+        self._client = httpx.Client(
+            timeout=30.0,
+            headers=service_token,
+            # Without a service token, sign in through cloudflared if the server is behind Access.
+            auth=None if service_token else CloudflareAccessLogin(self.base_url),
+        )
 
     def _headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
