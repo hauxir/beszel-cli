@@ -116,6 +116,7 @@ Override the config file with environment variables:
 
 - `BESZEL_URL` - Beszel hub URL
 - `BESZEL_TOKEN` - Auth token (alternative to login)
+- `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` - Cloudflare Access service token, for a server behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/). Sent as headers with every request. Set both or neither.
 
 ## Configuration
 

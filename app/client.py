@@ -1,13 +1,29 @@
+import os
 from typing import Any
 
 import httpx
+
+
+def access_headers() -> dict[str, str]:
+    """Cloudflare Access service-token headers, for a server behind Access.
+
+    Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET to send them with every
+    request; leave both unset when the server is not behind Access.
+    """
+    client_id = os.environ.get("CF_ACCESS_CLIENT_ID")
+    client_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET")
+    if bool(client_id) != bool(client_secret):
+        raise SystemExit("Set both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, or neither.")
+    if not client_id:
+        return {}
+    return {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
 
 
 class BeszelClient:
     def __init__(self, base_url: str, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
-        self._client = httpx.Client(timeout=30.0)
+        self._client = httpx.Client(timeout=30.0, headers=access_headers())
 
     def _headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
